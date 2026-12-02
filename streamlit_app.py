@@ -17,6 +17,7 @@ import os
 import json
 import uuid
 import datetime
+import tijd
 import traceback
 import logging as _logging
 import tempfile
@@ -215,6 +216,33 @@ def _wl_stats(results: list) -> dict:
         "pnl": _pnl,
         "roi": (_pnl / _staked * 100) if _staked else 0.0,
     }
+
+
+def _parlay_datum(parlay: dict) -> str:
+    """De datum (YYYY-MM-DD) waarop een parlay in de overzichten hoort.
+
+    Een gesettlede parlay die (nog) geen spiegelrij in `resultaten` heeft wordt
+    op vier plekken synthetisch toegevoegd: Dashboard, Bankroll, Bankroll
+    per-sport en Geplaatste Bets. Die vier gebruikten drie verschillende
+    datums — de parlay-datum, een lege string, of vandaag — waardoor dezelfde
+    parlay in de Dashboard-maandweergave in een andere maand kon vallen dan in
+    de Bankroll-maandweergave. Eén helper, één datum, overal hetzelfde.
+
+    Valt terug op de vroegste wedstrijddatum van de legs, en pas daarna op een
+    lege string. Bewust NIET op vandaag: dan schuift een oude parlay bij elke
+    pagina-refresh mee naar de huidige week. Een lege datum valt consequent
+    buiten elk periodeoverzicht — zichtbaar onbekend is beter dan onzichtbaar
+    in de verkeerde maand.
+    """
+    _d = str(parlay.get("datum") or "")[:10]
+    if _d:
+        return _d
+    _leg_datums = [
+        str(l.get("game_date") or "")[:10]
+        for l in (parlay.get("props_json") or [])
+        if str(l.get("game_date") or "").strip()
+    ]
+    return min(_leg_datums) if _leg_datums else ""
 
 
 def _sync_parlay_drift(rows: list, parlays: list) -> list:
@@ -600,17 +628,13 @@ with tab_dashboard:
         _dp_inzet = float(_dp.get("inzet") or 0)
         _dp_odds  = float(_dp.get("gecombineerde_odds") or 1.0)
         _dp_wl    = float(_dp.get("winst_verlies") or 0)
-        # Gesettlede parlays die niet in resultaten staan krijgen vandaag als datum
-        # zodat ze in het recente overzicht verschijnen en niet door een oude aanmaaKdatum wegvallen.
+        # Datum via _parlay_datum() — zie die helper: hier kregen gesettlede
+        # parlays VANDAAG als datum, waardoor ze bij elke refresh meeschoven
+        # naar de huidige week en in een andere maand vielen dan in Bankroll.
         _dp_uitkomst = _dp.get("uitkomst") or "open"
-        _dp_datum = (
-            datetime.date.today().isoformat()
-            if _dp_uitkomst in ("gewonnen", "verloren", "void")
-            else (_dp.get("datum") or datetime.date.today().isoformat())[:10]
-        )
         _dsh_resultaten.append({
             "id":            _dp_res_id,
-            "datum":         _dp_datum,
+            "datum":         _parlay_datum(_dp),
             "speler":        f"🎰 Parlay ({len(_dp_legs)} legs)",
             "bet":           ", ".join(str(l.get("player", "")) for l in _dp_legs[:3]) or "Parlay",
             "sport":         "Parlay",
@@ -664,14 +688,14 @@ with tab_dashboard:
     )
 
     # Week P&L (laatste 7 dagen)
-    _dsh_week_cutoff = (datetime.date.today() - datetime.timedelta(days=7)).isoformat()
+    _dsh_week_cutoff = (tijd.today() - datetime.timedelta(days=7)).isoformat()
     _dsh_week_gedaan = [r for r in _dsh_gedaan if r.get("datum","") >= _dsh_week_cutoff]
     _dsh_week_wl     = sum(float(r.get("winst_verlies") or 0) for r in _dsh_week_gedaan)
 
     # ── Welkomstregel ─────────────────────────────────────────────────────────
     st.markdown("### 🏠 Dashboard")
-    _dsh_datum_str = datetime.date.today().strftime("%-d %B %Y")
-    _dsh_fav_actief_count = sum(1 for f in _dsh_favorieten if str(f.get("game_date") or f.get("datum") or datetime.date.today().isoformat())[:10] >= datetime.date.today().isoformat())
+    _dsh_datum_str = tijd.today().strftime("%-d %B %Y")
+    _dsh_fav_actief_count = sum(1 for f in _dsh_favorieten if str(f.get("game_date") or f.get("datum") or tijd.today_iso())[:10] >= tijd.today_iso())
     st.caption(f"📅 {_dsh_datum_str}  ·  {len(_dsh_open)} open {'bet' if len(_dsh_open) == 1 else 'bets'}  ·  {_dsh_fav_actief_count} in Shortlist")
 
     # ── KPI-kaartjes (algemeen / All Time) ────────────────────────────────────
@@ -711,7 +735,7 @@ with tab_dashboard:
                   "juli","augustus","september","oktober","november","december"]
 
     # Verzamel alle (jaar, maand) combinaties met bets, plus de huidige maand
-    _dsh_today_d   = datetime.date.today()
+    _dsh_today_d   = tijd.today()
     _dsh_months_set = {(_dsh_today_d.year, _dsh_today_d.month)}
     for _r in _dsh_resultaten:
         _dt = (_r.get("datum") or "")[:10]
@@ -812,7 +836,7 @@ with tab_dashboard:
         _dsh_open_sorted = sorted(_dsh_open, key=lambda r: r.get("datum",""))
         _days_open_max   = 0
         try:
-            _days_open_max = (datetime.date.today() -
+            _days_open_max = (tijd.today() -
                               datetime.date.fromisoformat(_dsh_open_sorted[0].get("datum","")[:10])).days
         except Exception:
             pass
@@ -830,7 +854,7 @@ with tab_dashboard:
             _dop_id  = _dop.get("id","")
             _dop_dag = ""
             try:
-                _dop_dag = f"{(datetime.date.today() - datetime.date.fromisoformat(_dop.get('datum','')[:10])).days}d geleden"
+                _dop_dag = f"{(tijd.today() - datetime.date.fromisoformat(_dop.get('datum','')[:10])).days}d geleden"
             except Exception:
                 _dop_dag = _dop.get("datum","")[:10]
             _dop_inzet_tw = _dop.get("inzet")
@@ -902,8 +926,10 @@ with tab_dashboard:
                 _dopb2, _dopc2, _dopd2, _dope2 = st.columns(4)
                 if _dopb2.button("✅ Win",   key=f"dsh_won_{_dop_id}",  use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "gewonnen", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "gewonnen", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     _dop_odds_val = float(_dop.get("odds", 1.0))
                     # Parlay gewonnen → alle (niet-void) legs zijn per definitie geraakt,
                     # dus die hoeven niet nog los beoordeeld te worden.
@@ -916,8 +942,10 @@ with tab_dashboard:
                     st.rerun()
                 if _dopc2.button("❌ Loss",  key=f"dsh_lost_{_dop_id}", use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "verloren", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "verloren", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     _db_check(db.update_parlay(_raw_pid, {
                         "uitkomst": "verloren",
                         "winst_verlies": round(-_dop_inzet_val, 2),
@@ -925,8 +953,10 @@ with tab_dashboard:
                     st.rerun()
                 if _dopd2.button("⚪ Void",  key=f"dsh_void_{_dop_id}", use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "void", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "void", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     _db_check(db.update_parlay(_raw_pid, {
                         "uitkomst": "void",
                         "winst_verlies": 0.0,
@@ -940,18 +970,24 @@ with tab_dashboard:
                 _dopa.caption(f"{_dop.get('sport','')}{_team_caption_suffix(_dop)} · @ {_dop.get('odds','—')} · inzet €{float(_dop.get('inzet') or 0):.0f} · te winnen {_dop_te_winnen_s} · {_dop_dag}")
                 if _dopb.button("✅ Win",     key=f"dsh_won_{_dop_id}",  use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "gewonnen", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "gewonnen", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     st.rerun()
                 if _dopc.button("❌ Loss", key=f"dsh_lost_{_dop_id}", use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "verloren", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "verloren", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     st.rerun()
                 if _dopd.button("⚪ Void", key=f"dsh_void_{_dop_id}", use_container_width=True):
                     _dop_inzet_val = float(_dop.get("inzet", 10))
-                    _dop_fav = dict(_dop); _dop_fav["datum"] = datetime.date.today().isoformat()
-                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "void", _dop_inzet_val), "De uitkomst van de bet")
+                    _dop_fav = dict(_dop)  # datum = de wedstrijddatum die al in de rij staat;
+                    # die hier op vandaag zetten verplaatste een bet bij elke
+                    # statuswijziging naar de huidige week.
+                    _db_check(db.upsert_resultaat(_dop_id, _dop_fav, "void", _dop_inzet_val, resultaat_id=_dop_id), "De uitkomst van de bet")
                     st.rerun()
 
         if _dsh_open_shown < len(_dsh_open_sorted):
@@ -1017,7 +1053,7 @@ with tab_dashboard:
     with _dcol_r:
         # Shortlist preview
         st.markdown("#### ⭐ Shortlist")
-        _dsh_today = datetime.date.today().isoformat()
+        _dsh_today = tijd.today_iso()
         _dsh_favorieten_actief = [
             f for f in _dsh_favorieten
             if str(f.get("game_date") or f.get("datum") or _dsh_today)[:10] >= _dsh_today
@@ -1096,7 +1132,7 @@ with tab_analyse:
         _usage   = odds_api.get_usage()
         _calls   = _usage.get("calls", 0)
         _limiet  = _usage.get("limiet", 500)
-        _today   = datetime.date.today()
+        _today   = tijd.today()
         _nxt_str = (_today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1).strftime("%-d %B %Y")
         if _calls >= _limiet:
             st.warning(f"ℹ️ Bet365 verificatie tijdelijk uitgeschakeld (maandlimiet). Reset op {_nxt_str}.")
@@ -1514,7 +1550,7 @@ with tab_favorieten:
         _m_ev      = _mf7.number_input("EV (optioneel)", min_value=-1.0, max_value=5.0,
                                         value=0.0, step=0.01, format="%.3f",
                                         key="m_ev")
-        _m_game_date = _mf8.date_input("Wedstrijddatum", value=datetime.date.today(), key="m_game_date")
+        _m_game_date = _mf8.date_input("Wedstrijddatum", value=tijd.today(), key="m_game_date")
         _m_direct_inzet = st.checkbox(
             "📋 Direct inzetten als geplaatste weddenschap",
             key="m_direct_inzet", value=False,
@@ -1551,7 +1587,11 @@ with tab_favorieten:
 
     st.markdown("---")
     _favs    = db.load_favorieten()
-    _res_map = {r["id"]: r for r in db.load_resultaten()}
+    # Eén prop kan meerdere geplaatste weddenschappen hebben (zelfde speler +
+    # bet type, andere wedstrijddatum). Een platte {id: rij}-mapping liet er
+    # daarvan stilletjes een paar vallen, dus: index per fav_id, en kiezen op
+    # wedstrijddatum.
+    _res_idx = db.index_resultaten()
 
     if not _favs:
         st.markdown('<small style="color:#a0c4ff;">ℹ️ Nog geen favorieten. Klik op ⭐ in een prop-kaart om te bewaren of voeg er handmatig een toe.</small>', unsafe_allow_html=True)
@@ -1573,7 +1613,7 @@ with tab_favorieten:
             st.markdown("---")
 
         # ── Splits favorieten in actief vs. verlopen ──────────────────────────
-        _today_iso = datetime.date.today().isoformat()
+        _today_iso = tijd.today_iso()
 
         def _fav_game_date(fav: dict) -> str:
             # Gebruik game_date als aanwezig, anders datum (wanneer toegevoegd)
@@ -1602,14 +1642,15 @@ with tab_favorieten:
 
         for _idx, _fav in enumerate(_favs_active[:_act_shown]):
             _fid      = _fav.get("id", "")
-            _res      = _res_map.get(_fid, {})
+            _gd       = _fav_game_date(_fav)
+            _res      = db.kies_resultaat(_res_idx, _fid, _gd)
             _uitkomst = _res.get("uitkomst", "")
             _icon     = "✅" if _uitkomst == "gewonnen" else ("❌" if _uitkomst == "verloren" else ("⚪" if _uitkomst == "void" else "⏳"))
             _ev_disp  = f"{float(_fav.get('ev_score') or 0):+.3f}"
 
             with st.expander(
                 f"{_icon} {_fav.get('speler','')} · {_fav.get('bet','')} "
-                f"@ {_fav.get('odds','')}  |  EV {_ev_disp}  |  {_fav.get('datum','')}",
+                f"@ {_fav.get('odds','')}  |  EV {_ev_disp}  |  {_gd}",
                 expanded=(_uitkomst == ""),
             ):
                 _ci, _cd = st.columns([4, 1])
@@ -1644,7 +1685,7 @@ with tab_favorieten:
                     ):
                         db.remove_favoriet(_fid)
                         if not _settled_a:
-                            _db_check(db.remove_resultaat(_fid), "Het verwijderen van de bet")
+                            _db_check(db.remove_resultaat(_fid, datum=_gd), "Het verwijderen van de bet")
                         st.rerun()
                     if _settled_a:
                         st.caption("ℹ️ P&L blijft")
@@ -1665,14 +1706,18 @@ with tab_favorieten:
                         "⚠️ Voor deze bet is nog geen inzet vastgelegd — controleer het "
                         "bedrag hierboven voordat je de uitkomst zet, anders wijkt je P&L af."
                     )
-                # Gebruik de (eventueel aangepaste) odds bij opslaan.
-                # Overschrijf _fav["datum"] met vandaag — dat veld is de datum
-                # waarop de favoriet aan de Shortlist werd toegevoegd (mogelijk
-                # weken/maanden geleden) en mag niet dienst doen als placement-
-                # datum. upsert_resultaat() behoudt vervolgens automatisch de
-                # placement-datum bij een status-update (open → gewonnen).
-                _fav_met_odds = {**_fav, "odds": _odds,
-                                 "datum": datetime.date.today().isoformat()}
+                # Gebruik de (eventueel aangepaste) odds bij opslaan, en boek de
+                # bet op de WEDSTRIJDdatum.
+                #
+                # Hier stond `"datum": vandaag`. Bij de verlopen bets 130 regels
+                # lager stond `"datum": _gd_e` (de wedstrijddatum) met als
+                # toelichting "zodat de bet in de juiste week/maand terechtkomt".
+                # Exact dezelfde knop boekte dus op twee verschillende datums,
+                # puur afhankelijk van of de wedstrijd al gespeeld was — en
+                # daarmee stond dezelfde bet bij de een in week 48 en bij de
+                # ander in week 49. De wedstrijddatum is de juiste: die bepaalt
+                # in welke periode de P&L hoort.
+                _fav_met_odds = {**_fav, "odds": _odds, "datum": _gd}
                 _cpl, _cw, _cl, _cv, _cp = st.columns(5)
                 if _cpl.button("📋 Geplaatst", key=f"placed_{_fid}_{_idx}", use_container_width=True,
                                help="Markeer als geplaatst (uitkomst nog onbekend). "
@@ -1696,7 +1741,7 @@ with tab_favorieten:
                     _remember_inzet(_inzet)
                     st.rerun()
                 if _cp.button("⏳ Reset",    key=f"reset_{_fid}_{_idx}", use_container_width=True):
-                    _db_check(db.remove_resultaat(_fid), "Het terugzetten van de bet")
+                    _db_check(db.remove_resultaat(_fid, datum=_gd), "Het terugzetten van de bet")
                     st.rerun()
 
                 # ── Doorsturen naar Parlay Builder ────────────────────────────
@@ -1750,7 +1795,7 @@ with tab_favorieten:
                     _fid_e  = _fav_e.get("id", "")
                     _gd_e   = _fav_game_date(_fav_e)
                     _ev_e   = f"{float(_fav_e.get('ev_score') or 0):+.3f}"
-                    _res_e  = _res_map.get(_fid_e, {})
+                    _res_e  = db.kies_resultaat(_res_idx, _fid_e, _gd_e)
                     _uit_e  = _res_e.get("uitkomst", "")
                     _ic_e   = ("✅" if _uit_e == "gewonnen" else
                                "❌" if _uit_e == "verloren" else
@@ -1815,7 +1860,7 @@ with tab_favorieten:
                             _db_check(db.upsert_resultaat(_fid_e, _fav_e_met_odds, "void", _inz_e), "De uitkomst van de bet")
                             _remember_inzet(_inz_e); st.rerun()
                         if _er.button("⏳ Reset", key=f"reset_exp_{_fid_e}_{_idx_e}", use_container_width=True):
-                            _db_check(db.remove_resultaat(_fid_e), "Het terugzetten van de bet")
+                            _db_check(db.remove_resultaat(_fid_e, datum=_gd_e), "Het terugzetten van de bet")
                             st.rerun()
                         if _res_e:
                             # Supabase kan null teruggeven voor beide velden; `or 0`
@@ -1846,7 +1891,7 @@ with tab_bankroll:
     import pandas as pd
     from collections import defaultdict as _defaultdict
 
-    _bk_today = datetime.date.today()
+    _bk_today = tijd.today()
 
     # ── Zet standaard geselecteerde dag ──────────────────────────────────────
     if st.session_state.bk_selected_day is None:
@@ -1873,7 +1918,7 @@ with tab_bankroll:
         _bkp_legs = _bkp.get("props_json") or []
         _bk_all_settled.append({
             "id":            _bkp_id,
-            "datum":         (_bkp.get("datum") or "")[:10],
+            "datum":         _parlay_datum(_bkp),
             "speler":        f"🎰 Parlay ({len(_bkp_legs)} legs)",
             "bet":           ", ".join(str(l.get("player","")) for l in _bkp_legs[:3]) or "Parlay",
             "sport":         "Parlay",
@@ -2415,7 +2460,7 @@ with tab_bankroll:
         _bk_kind   = _bkf4.selectbox("Type",     ["Alles","Singles","Parlays"], key="bk_kind")
         st.markdown("---")
     
-        _today_bk = datetime.date.today()
+        _today_bk = tijd.today()
     
         def _bk_filter(r: dict) -> bool:
             if _bk_sport != "Alles" and _bk_sport.lower() not in (r.get("sport","") or "").lower():
@@ -2467,7 +2512,7 @@ with tab_bankroll:
             _p_legs  = _p.get("props_json") or []
             _p_entry = {
                 "id":            _p_res_id,
-                "datum":         (_p.get("datum") or "")[:10],
+                "datum":         _parlay_datum(_p),
                 "speler":        f"🎰 Parlay ({len(_p_legs)} legs)",
                 "bet":           ", ".join(str(l.get("player", "")) for l in _p_legs[:3]) or "Parlay",
                 "sport":         "Parlay",
@@ -3067,7 +3112,7 @@ with tab_parlay:
     _p_match   = st.text_input("Wedstrijd (optioneel)", key=f"p_match_{_fv}",
                                 placeholder="bijv. Tampa Bay Rays @ New York Yankees",
                                 help="Wordt getoond bij de leg zodat je kunt zien in welke wedstrijd deze speler actief is.")
-    _p_game_date = st.date_input("Wedstrijddatum", value=datetime.date.today(), key=f"p_game_date_{_fv}",
+    _p_game_date = st.date_input("Wedstrijddatum", value=tijd.today(), key=f"p_game_date_{_fv}",
                                   help="Wordt gebruikt om deze leg later automatisch te beoordelen.")
 
     # Hit rate: echt optioneel — vink aan om in te vullen
@@ -3156,7 +3201,7 @@ with tab_parlay:
                                 "bet_type": b.get("bet_type",""),
                                 "odds":     float(b.get("odds") or 1.5),
                                 "hit_rate": float(b.get("composite") or b.get("linemate_hr") or 0.5),
-                                "game_date": b.get("game_date") or datetime.date.today().isoformat(),
+                                "game_date": b.get("game_date") or tijd.today_iso(),
                                 "team":       b.get("team", ""),
                                 "match_home": b.get("match_home", ""),
                                 "match_away": b.get("match_away", ""),
@@ -3240,7 +3285,7 @@ with tab_parlay:
         _pb1, _pb2 = st.columns(2)
         # Duplicaatcheck: waarschuw als er al een parlay bestaat met dezelfde odds + inzet van vandaag
         _existing_parlays_check = db.load_parlays()
-        _today_str = datetime.date.today().isoformat()
+        _today_str = tijd.today_iso()
         _dupe_candidates = [
             p for p in _existing_parlays_check
             if abs(float(p.get("gecombineerde_odds") or 0) - round(_comb_odds, 4)) < 0.01
@@ -3258,7 +3303,7 @@ with tab_parlay:
             _new_prl_id = str(uuid.uuid4())[:8]
             db.save_parlay({
                 "id":                 _new_prl_id,
-                "datum":              datetime.datetime.now().isoformat(),
+                "datum":              tijd.now_iso(),
                 "props_json":         list(_legs),
                 "gecombineerde_odds": round(_comb_odds, 4),
                 "hit_kans":           round(_hit_ch, 6) if _hit_ch_known else None,
@@ -3280,7 +3325,7 @@ with tab_parlay:
                     "bet":           ", ".join(
                         l.get("player","") or l.get("bet_type","") for l in _legs[:3]
                     ),
-                    "datum":         datetime.datetime.now().isoformat(),
+                    "datum":         tijd.now_iso(),
                     "import_method": "handmatig",
                     "bookmaker":     "",
                     "rating":        "",
@@ -3411,7 +3456,9 @@ with tab_parlay:
                         _auto_inzet = float(_prl.get("inzet", 10) or 10)
                         _auto_fav_base = {
                             "odds":       _eff_odds,
-                            "datum":      datetime.date.today().isoformat(),
+                            # datum van de parlay zelf — een statuswijziging mag de
+                            # bet niet naar de huidige week verplaatsen.
+                            "datum":      str(_prl.get("datum") or tijd.today_iso())[:10],
                             "speler":     f"🎰 Parlay ({len(_prl_legs)} legs)",
                             "bet":        ", ".join(str(l.get("player","")) for l in _prl_legs[:3]) or "Parlay",
                             "sport":      "Parlay",
@@ -3460,7 +3507,8 @@ with tab_parlay:
                         _prl_legs = _prl.get("props_json", []) or []
                         _prl_fav  = {
                             "odds":      _prl_odds,
-                            "datum":     datetime.date.today().isoformat(),
+                            # zie hierboven: datum van de parlay, niet vandaag
+                            "datum":     str(_prl.get("datum") or tijd.today_iso())[:10],
                             "speler":    f"🎰 Parlay ({len(_prl_legs)} legs)",
                             "bet":       ", ".join([str(l.get("player","")) for l in _prl_legs[:3]]) or "Parlay",
                             "sport":     "Parlay",
@@ -3478,7 +3526,8 @@ with tab_parlay:
                         _prl_legs = _prl.get("props_json", []) or []
                         _prl_fav  = {
                             "odds":      _prl_odds,
-                            "datum":     datetime.date.today().isoformat(),
+                            # zie hierboven: datum van de parlay, niet vandaag
+                            "datum":     str(_prl.get("datum") or tijd.today_iso())[:10],
                             "speler":    f"🎰 Parlay ({len(_prl_legs)} legs)",
                             "bet":       ", ".join([str(l.get("player","")) for l in _prl_legs[:3]]) or "Parlay",
                             "sport":     "Parlay",
@@ -3558,7 +3607,7 @@ with tab_geplaatst:
         _gpp_legs = _gpp.get("props_json") or []
         _alle_res_gp.append({
             "id":            _gpp_res_id,
-            "datum":         (_gpp.get("datum") or datetime.date.today().isoformat())[:10],
+            "datum":         _parlay_datum(_gpp),
             "speler":        f"🎰 Parlay ({len(_gpp_legs)} legs)",
             "bet":           f"{len(_gpp_legs)}-leg parlay",
             "sport":         "Parlay",
@@ -3902,7 +3951,7 @@ with tab_geplaatst:
                                         # Toast alleen bij een geslaagde write — een toast
                                         # overleeft de rerun, dus anders zie je een groene
                                         # bevestiging én de rode foutmelding tegelijk.
-                                        if _db_check(db.upsert_resultaat(_b_id, _undo_fav, "open", _undo_inzet),
+                                        if _db_check(db.upsert_resultaat(_b_id, _undo_fav, "open", _undo_inzet, resultaat_id=_b_id),
                                                      "Het terugzetten naar open"):
                                             st.toast("↩️ Terug naar open — de inzet staat weer als openstaand geboekt.")
                                     st.rerun()
@@ -3970,7 +4019,7 @@ with tab_geplaatst:
                                 try:
                                     _cur_datum_e = datetime.date.fromisoformat(_b.get("datum","")[:10])
                                 except Exception:
-                                    _cur_datum_e = datetime.date.today()
+                                    _cur_datum_e = tijd.today()
 
                                 with st.form(key=f"gp_edit_{_b_id}"):
                                     st.markdown("**✏️ Weddenschap wijzigen**")
@@ -4016,7 +4065,14 @@ with tab_geplaatst:
                                         "import_method": _b.get("import_method", ""),
                                         "bookmaker":     _b.get("bookmaker", ""),
                                     }
-                                    _db_check(db.upsert_resultaat(_b_id, _upd_fav, _e_uit, _e_inzet), "De bijgewerkte bet")
+                                    # resultaat_id=_b_id → werk DEZE rij bij, ook als de
+                                    # datum in het formulier is gewijzigd. Zonder dat kwam
+                                    # een datumwijziging nooit aan: upsert_resultaat() hield
+                                    # de bestaande datum vast en gooide de ingevulde weg.
+                                    _db_check(
+                                        db.upsert_resultaat(_b_id, _upd_fav, _e_uit,
+                                                            _e_inzet, resultaat_id=_b_id),
+                                        "De bijgewerkte bet")
                                     if str(_b_id).startswith("parlay_"):
                                         _ep_id = str(_b_id)[len("parlay_"):]
                                         _ep_wl = (round(_e_inzet * (_e_odds - 1), 2)
@@ -4182,7 +4238,7 @@ with tab_history:
                             # de 361 favorieten stond en modelvalidatie onmogelijk was.
                             "composite": float(_hp.get("composite") or 0),
                             "rating":    _hp.get("rating", ""),
-                        }, source_session_id=_sid, game_date=datetime.date.today().isoformat())
+                        }, source_session_id=_sid, game_date=tijd.today_iso())
                         st.success(f"✅ {_player} toegevoegd aan Shortlist")
                         st.rerun()
                     # Parlay knop
@@ -4194,7 +4250,7 @@ with tab_history:
                             "bet_type": _bet_type,
                             "odds":     float(_hp.get("odds") or 1.5),
                             "hit_rate": float(_hp.get("composite") or 0.5),
-                            "game_date": _hp.get("game_date") or (datum[:10] if datum else datetime.date.today().isoformat()),
+                            "game_date": _hp.get("game_date") or (datum[:10] if datum else tijd.today_iso()),
                             "team":       _hp.get("team", ""),
                             "match_home": _hp.get("match_home", ""),
                             "match_away": _hp.get("match_away", ""),

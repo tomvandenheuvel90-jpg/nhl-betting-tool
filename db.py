@@ -66,23 +66,18 @@ import os
 from pathlib import Path
 from typing import Optional, List, Dict
 
+import tijd
+
 # ─── Tijdzone helper ──────────────────────────────────────────────────────────
-# Streamlit Cloud draait op UTC. Gebruik de TZ-omgevingsvariabele als die is
-# ingesteld (bijv. "Europe/Amsterdam"), anders val terug op UTC+2 (CEST).
+# Zie tijd.py — daar staat één definitie van "nu" voor de hele app. De vorige
+# implementatie hier had een hardgecodeerde offset van UTC+2 ("Nederland
+# zomer"), die de helft van het jaar een uur fout was en 's avonds na 23:00 de
+# datum van morgen opleverde.
 
 def _now_local() -> datetime.datetime:
     """Geeft de huidige tijd in de lokale tijdzone van de gebruiker."""
-    tz_name = os.environ.get("TZ", "")
-    if tz_name:
-        try:
-            import zoneinfo
-            tz = zoneinfo.ZoneInfo(tz_name)
-            return datetime.datetime.now(tz)
-        except Exception:
-            pass
-    # Fallback: UTC+2 (Nederland zomer / CEST)
-    tz_offset = datetime.timezone(datetime.timedelta(hours=2))
-    return datetime.datetime.now(tz_offset)
+    return tijd.now_local()
+
 
 # ─── Paden voor lokale JSON fallback ──────────────────────────────────────────
 
@@ -326,7 +321,7 @@ def supabase_probe_write(table: str = "settings") -> dict:
     elif table == "bankroll_mutations":
         row = {
             "id":           probe_id,
-            "datum":        datetime.date.today().isoformat(),
+            "datum":        tijd.today_iso(),
             "bedrag":       0.0,
             "omschrijving": "probe",
         }
@@ -414,8 +409,110 @@ def make_fav_id(player: str, bet_type: str) -> str:
     ).hexdigest()[:10]
 
 
+# ─── Resultaat-ID's ───────────────────────────────────────────────────────────
+# De resultaten-tabel gebruikte make_fav_id(speler, bet_type) als primary key.
+# Dat is een UPSERT-sleutel zonder datum, dus een TWEEDE weddenschap op dezelfde
+# prop (Connor McDavid — Anytime Goal Scorer, andere wedstrijd) landde op
+# DEZELFDE rij: de eerste bet werd stil overschreven in plaats van toegevoegd.
+# De inzet/odds van de nieuwe bet kwamen erin, maar de datum van de oude bleef
+# staan — vandaar zowel "toevoegen werkt niet" als "de datums zijn verkeerd".
+#
+# Een geplaatste weddenschap is uniek per prop ÉN wedstrijddatum, dus dat is nu
+# de sleutel: "<fav_id>#<YYYY-MM-DD>". Oude rijen (alleen fav_id, zonder '#')
+# blijven werken: fav_id_of() leest ze ongewijzigd en ze worden bijgewerkt in
+# plaats van gedupliceerd.
+
+_SETTLED = ("gewonnen", "verloren", "void")
+
+
+def fav_id_of(resultaat_id: str) -> str:
+    """Het fav_id achter een resultaat-id, oude en nieuwe stijl."""
+    return str(resultaat_id or "").split("#", 1)[0]
+
+
+def make_resultaat_id(fav_id: str, datum: str) -> str:
+    """Sleutel voor één geplaatste weddenschap: prop + wedstrijddatum."""
+    d = str(datum or "")[:10]
+    if not d or str(fav_id).startswith(("parlay_", "direct_")) or "#" in str(fav_id):
+        return str(fav_id)
+    return f"{fav_id}#{d}"
+
+
+def _resolve_resultaat_id(fav_id: str, datum: str, resultaat_id: str = "") -> str:
+    """Bepaal onder welk id deze bet geschreven of verwijderd wordt.
+
+    * resultaat_id meegegeven → de aanroeper heeft een bestaande rij in handen
+      (dashboard, edit-formulier, Geplaatste Bets) en wil die bijwerken, ook als
+      de datum wijzigt. Dat is het verschil tussen "deze bet aanpassen" en "een
+      nieuwe bet toevoegen" — zonder dat onderscheid kan geen enkele heuristiek
+      de twee betrouwbaar scheiden.
+    * anders: bestaat er al een placement van deze prop op deze wedstrijddatum?
+      Zo ja die rij bijwerken (open → gewonnen), zo nee een nieuwe rij.
+    """
+    if resultaat_id:
+        return str(resultaat_id)
+    fav_id = str(fav_id)
+    if fav_id.startswith(("parlay_", "direct_")) or "#" in fav_id:
+        return fav_id
+    d = str(datum or "")[:10]
+    try:
+        rijen = load_resultaten()
+    except Exception:
+        rijen = []
+
+    # 1. Een rij in de oude stijl (id == fav_id, zonder datum in de sleutel) die
+    #    nog OPEN staat is dezelfde weddenschap die nu gesettled wordt. Die moet
+    #    bijgewerkt worden, anders blijft hij als open spookregel in de bankroll
+    #    staan naast de nieuwe rij. De datum wordt daarbij meteen gecorrigeerd
+    #    naar de wedstrijddatum.
+    #    Staat de oude rij al op gewonnen/verloren/void, dan is die bet klaar en
+    #    is dit een NIEUWE weddenschap op dezelfde prop → stap 3.
+    for r in rijen:
+        if r.get("id") == fav_id and str(r.get("uitkomst") or "").lower() not in _SETTLED:
+            return fav_id
+
+    # 2. Bestaat er al een placement van deze prop op deze wedstrijddatum?
+    if d:
+        for r in rijen:
+            if fav_id_of(r.get("id", "")) == fav_id and str(r.get("datum") or "")[:10] == d:
+                return str(r.get("id"))
+
+    # 3. Nieuwe weddenschap.
+    return make_resultaat_id(fav_id, d)
+
+
+def index_resultaten(results: Optional[list] = None) -> dict:
+    """{fav_id: [rijen]} — rijen gesorteerd op wedstrijddatum, nieuwste eerst.
+
+    Vervangt `{r["id"]: r for r in load_resultaten()}`: één prop kan nu meerdere
+    geplaatste weddenschappen hebben, dus een plat id→rij-mapping verliest er
+    stilletjes een paar.
+    """
+    idx: dict = {}
+    for r in (results if results is not None else load_resultaten()):
+        idx.setdefault(fav_id_of(r.get("id", "")), []).append(r)
+    for rijen in idx.values():
+        rijen.sort(key=lambda r: str(r.get("datum") or ""), reverse=True)
+    return idx
+
+
+def kies_resultaat(idx: dict, fav_id: str, datum: str = "") -> dict:
+    """De resultaat-rij van deze prop op deze wedstrijddatum.
+
+    Zonder datum (of zonder treffer) de rij met de meest recente
+    wedstrijddatum, zodat bestaande weergaven blijven werken.
+    """
+    rijen = idx.get(str(fav_id)) or []
+    d = str(datum or "")[:10]
+    if d:
+        for r in rijen:
+            if str(r.get("datum") or "")[:10] == d:
+                return r
+    return rijen[0] if rijen else {}
+
+
 def _cutoff_date() -> str:
-    return (datetime.date.today() - datetime.timedelta(days=HISTORY_DAYS)).isoformat()
+    return (tijd.today() - datetime.timedelta(days=HISTORY_DAYS)).isoformat()
 
 
 def _get_used_session_ids() -> set:
@@ -610,17 +707,24 @@ def load_favorieten() -> list:
 
 
 def save_favorieten(favs: list) -> None:
-    """Alleen gebruikt als Supabase niet beschikbaar is."""
+    """Alleen gebruikt als Supabase niet beschikbaar is.
+
+    Leegt zelf de TTL-cache. Die stond voorheen alleen bij de aanroepers, dus
+    één vergeten _ttl_clear() betekende dat load_favorieten() tot 60 seconden
+    verouderde data bleef teruggeven — een toegevoegde bet die "niet
+    doorkwam". De cache legen hoort bij het schrijven, niet bij de aanroeper.
+    """
     try:
         FAV_FILE.write_text(
             json.dumps(favs, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     except Exception:
         pass
+    _ttl_clear("favorieten")
 
 
 def add_favoriet(fav_id: str, bet: dict, source_session_id: str = "", game_date: str = "") -> None:
-    datum = datetime.date.today().isoformat()
+    datum = tijd.today_iso()
 
     # ── Bestaande waarden beschermen ──────────────────────────────────────────
     # Dit is een UPSERT op make_fav_id(speler, bet_type), dus dezelfde prop die
@@ -766,9 +870,13 @@ def _write_resultaten(results: list):
     except Exception as e:
         import logging; logging.warning(f"_write_resultaten (lokale JSON): {e}")
         return str(e)
+    finally:
+        # Zie save_favorieten(): de cache legen hoort bij het schrijven.
+        _ttl_clear("resultaten")
 
 
-def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float) -> dict:
+def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float,
+                     resultaat_id: str = "") -> dict:
     """Schrijf of werk een rij in de resultaten-tabel bij (de enige plek waar
     P&L geboekt wordt).
 
@@ -784,6 +892,13 @@ def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float) -> dic
     Reden: de functie retourneerde eerder None en slikte alle excepties in,
     waardoor een mislukte write nergens zichtbaar was en de app een groene
     bevestiging toonde terwijl er niets was geboekt.
+
+    `resultaat_id` geef je mee als je een BESTAANDE rij bijwerkt waarvan je het
+    id al hebt (dashboard, edit-formulier, terug-naar-open). Zonder dat
+    argument is de aanroep "boek een weddenschap op deze prop + wedstrijddatum":
+    bestaat die al dan wordt hij bijgewerkt, bestaat hij niet dan komt er een
+    nieuwe rij bij — in plaats van de vorige bet op dezelfde prop te
+    overschrijven.
     """
     odds = float(fav.get("odds", 1.0))
     if uitkomst == "gewonnen":
@@ -794,28 +909,24 @@ def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float) -> dic
         wl = 0.0  # inzet teruggestort, netto neutraal
     else:  # "open" — nog niet gesettled, geen P&L boeken
         wl = 0.0
-    _is_parlay = str(fav_id).startswith("parlay_")
+    _is_parlay = str(resultaat_id or fav_id).startswith("parlay_")
 
     # ── Datum bepalen ─────────────────────────────────────────────────────────
-    # Bij een UPDATE (rij bestaat al, bijv. status gaat van open → gewonnen):
-    # behoud de oorspronkelijke placement-datum.
-    # Bij een NIEUWE rij: gebruik de meegegeven datum (uit bijv. screenshot
-    # upload, waar de gebruiker de wedstrijddatum invult), anders vandaag.
-    _existing_datum = ""
-    try:
-        _existing_datum = next(
-            (r.get("datum", "") for r in load_resultaten() if r.get("id") == fav_id),
-            "",
-        )
-    except Exception:
-        pass
-    if _existing_datum:
-        _datum_val = _existing_datum
-    else:
-        _datum_val = fav.get("datum") or datetime.date.today().isoformat()
+    # `datum` in deze tabel is de WEDSTRIJDDATUM — dat is wat de week- en
+    # maandoverzichten en de bankroll nodig hebben om een bet in de juiste
+    # periode te boeken.
+    #
+    # Hier stond eerder: "bestaat de rij al, behoud dan de bestaande datum".
+    # Die regel was bedoeld voor een status-update (open → gewonnen), maar sloeg
+    # ook toe bij een nieuwe bet op dezelfde prop en bij het edit-formulier —
+    # waardoor een datum die de gebruiker zelf invulde stil werd weggegooid. De
+    # datum wordt nu altijd overgenomen; welke RIJ je bijwerkt bepaalt
+    # `resultaat_id` / de wedstrijddatum, niet dit veld.
+    _datum_val = str(fav.get("datum") or tijd.today_iso())[:10]
+    _row_id = _resolve_resultaat_id(fav_id, _datum_val, resultaat_id)
 
     row  = {
-        "id":                fav_id,
+        "id":                _row_id,
         "datum":             _datum_val,
         "speler":            fav.get("speler") or fav.get("player", ""),
         "team":              fav.get("team", ""),   # team van speler/bet
@@ -858,7 +969,7 @@ def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float) -> dic
                 import logging; logging.warning(f"Supabase upsert_resultaat: {_exc_basic}")
                 _sb_error = str(_exc_basic)
 
-    results = [r for r in load_resultaten() if r.get("id") != fav_id]
+    results = [r for r in load_resultaten() if r.get("id") != _row_id]
     results.insert(0, row)
     _local_err = _write_resultaten(results)
     _ttl_clear("resultaten")
@@ -874,12 +985,27 @@ def upsert_resultaat(fav_id: str, fav: dict, uitkomst: str, inzet: float) -> dic
     return {"ok": True, "error": None, "degraded": False}
 
 
-def remove_resultaat(fav_id: str) -> dict:
-    """Verwijder een rij uit de resultaten-tabel.
+def remove_resultaat(fav_id: str, datum: str = "") -> dict:
+    """Verwijder één rij uit de resultaten-tabel.
 
     Geeft dezelfde status-dict terug als upsert_resultaat():
     {"ok": bool, "error": str|None, "degraded": bool}
+
+    `fav_id` mag een resultaat-id zijn (Geplaatste Bets heeft dat in handen) of
+    een fav_id. In het laatste geval bepaalt `datum` WELKE geplaatste
+    weddenschap op die prop verdwijnt; zonder datum de oude-stijl rij. Zo
+    verwijdert een 🗑️ op één bet niet langer per ongeluk een andere bet op
+    dezelfde prop.
     """
+    if datum and "#" not in str(fav_id) and not str(fav_id).startswith(("parlay_", "direct_")):
+        _d = str(datum)[:10]
+        _treffer = next(
+            (str(r.get("id")) for r in load_resultaten()
+             if fav_id_of(r.get("id", "")) == str(fav_id)
+             and str(r.get("datum") or "")[:10] == _d),
+            "",
+        )
+        fav_id = _treffer or _resolve_resultaat_id(fav_id, datum, "")
     _sb_error = None
     if _using_supabase:
         try:
@@ -1499,7 +1625,7 @@ def add_direct_bet(speler: str, sport: str, bet_type: str, odds: float,
         "sport":     sport,
         "odds":      odds,
         "ev_score":  ev_score,
-        "datum":     datum or datetime.date.today().isoformat(),
+        "datum":     datum or tijd.today_iso(),
     }
     upsert_resultaat(fav_id, fav, uitkomst, inzet)
     return fav_id

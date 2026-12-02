@@ -12,6 +12,7 @@ import json
 import re
 import uuid
 import datetime
+import tijd
 
 import streamlit as st
 
@@ -195,7 +196,7 @@ def extract_bet_from_screenshot(client, image_bytes: bytes, bookmaker: str = "au
     mime  = _detect_mime(image_bytes)
     b64   = base64.standard_b64encode(image_bytes).decode()
 
-    today = datetime.date.today()
+    today = tijd.today()
     # Unified prompt — model detecteert bookmaker zelf uit de screenshot
     prompt = _UNIFIED_PROMPT_TEMPLATE.format(today=today.isoformat(), year=today.year) + _JSON_SPEC
 
@@ -417,13 +418,13 @@ def _render_confirmation(context: str, db) -> None:
     _date_auto = False
     try:
         _gd_default = datetime.date.fromisoformat(data.get("game_date") or "")
-        if _gd_default.year < datetime.date.today().year:
+        if _gd_default.year < tijd.today().year:
             # Model heeft verkeerd jaar ingevuld → gebruik vandaag als fallback
-            _gd_default = datetime.date.today()
+            _gd_default = tijd.today()
         else:
             _date_auto = True
     except (ValueError, TypeError):
-        _gd_default = datetime.date.today()
+        _gd_default = tijd.today()
     _date_label = "✅ Wedstrijddatum (uit screenshot)" if _date_auto else "⚠️ Wedstrijddatum (niet herkend — controleer)"
     _game_date = st.date_input(_date_label, value=_gd_default, key=_sk(context, "game_date"))
 

@@ -147,7 +147,9 @@ def verzamel_paren():
             redenen["parlay"] += 1
             continue
 
-        fav = favs.get(rid)
+        # Het resultaat-id is nu "<fav_id>#<wedstrijddatum>" (zie db.fav_id_of):
+        # rechtstreeks op rid joinen vond geen enkele favoriet meer.
+        fav = favs.get(db.fav_id_of(rid))
         if not fav:
             redenen["geen favoriet"] += 1
             continue
