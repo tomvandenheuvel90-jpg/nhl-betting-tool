@@ -399,7 +399,10 @@ def _render_confirmation(context: str, db) -> None:
 
     col4, col5, col6 = st.columns(3)
     _status = col4.selectbox(
-        "Status", ["open", "gewonnen", "verloren"],
+        # "void" hoort hier ook bij — overal elders in de app zijn dit de vier
+        # uitkomsten. Zonder deze optie was een geannuleerde bet niet te
+        # importeren zonder hem daarna in Geplaatste Bets te gaan bijwerken.
+        "Status", ["open", "gewonnen", "verloren", "void"],
         key=_sk(context, "status"),
     )
     _ref = col5.text_input(
@@ -418,11 +421,20 @@ def _render_confirmation(context: str, db) -> None:
     _date_auto = False
     try:
         _gd_default = datetime.date.fromisoformat(data.get("game_date") or "")
-        if _gd_default.year < tijd.today().year:
-            # Model heeft verkeerd jaar ingevuld → gebruik vandaag als fallback
-            _gd_default = tijd.today()
-        else:
+        # Plausibiliteitscontrole op een VENSTER rond vandaag, niet op het
+        # kalenderjaar.
+        #
+        # Hier stond `if _gd_default.year < tijd.today().year`. Die test is in
+        # januari altijd waar voor een bet van december: de echte wedstrijddatum
+        # werd dan weggegooid en vervangen door vandaag, waardoor de bet in de
+        # verkeerde week en maand belandde. Een venster van een jaar terug tot
+        # twee maanden vooruit vangt een verkeerd ingevuld jaar nog steeds op,
+        # zonder een geldige datum over de jaargrens te slopen.
+        _vandaag = tijd.today()
+        if (_vandaag - datetime.timedelta(days=365)) <= _gd_default <= (_vandaag + datetime.timedelta(days=60)):
             _date_auto = True
+        else:
+            _gd_default = _vandaag
     except (ValueError, TypeError):
         _gd_default = tijd.today()
     _date_label = "✅ Wedstrijddatum (uit screenshot)" if _date_auto else "⚠️ Wedstrijddatum (niet herkend — controleer)"
@@ -462,6 +474,14 @@ def _render_confirmation(context: str, db) -> None:
                     "player":      _lp or None,
                     "team":        _lt or None,
                 })
+        if n_legs == 1 and bt_raw in ("parlay", "bet_builder"):
+            st.warning(
+                "⚠️ Het screenshot is herkend als "
+                f"{'parlay' if bt_raw == 'parlay' else 'bet builder'}, maar er is "
+                "maar één leg uitgelezen. Hij wordt daarom als **losse bet** "
+                "opgeslagen. Horen er meer legs bij? Annuleer dan en maak een "
+                "screenshot waarop alle legs zichtbaar zijn."
+            )
     else:
         st.info("Geen legs herkend — wordt als single bet opgeslagen.")
 
@@ -489,10 +509,17 @@ def _render_confirmation(context: str, db) -> None:
 
     st.markdown("---")
 
-    # Blokkeer dubbele opslag: zodra saving=True de knop niet meer tonen
+    # Blokkeer dubbele opslag: zodra saving=True de knop niet meer tonen.
+    #
+    # Hier stond `st.stop()`. Dat stopt niet alleen dit importpaneel maar het
+    # HELE script — alles onder dit punt in de app rendert dan niet meer. Bleef
+    # `saving` ooit op True hangen (zie de try/finally bij de Opslaan-knop),
+    # dan leek daardoor de hele app stuk in plaats van alleen de import.
+    # Gewoon terugkeren uit deze functie blokkeert de knop even goed en laat de
+    # rest van de app met rust.
     if st.session_state.get(_sk(context, "saving")):
-        with st.spinner("Opslaan… even geduld."):
-            st.stop()
+        st.info("⏳ Opslaan… even geduld.")
+        return
 
     btn1, btn2, btn3 = st.columns([3, 2, 1])
     confirm = btn1.button("✅ Opslaan", type="primary", key=_sk(context, "confirm"))
@@ -501,11 +528,29 @@ def _render_confirmation(context: str, db) -> None:
 
     if confirm:
         st.session_state[_sk(context, "saving")] = True
-        with st.spinner("Opslaan… even geduld."):
-            _do_save(context, db, data, edited_legs,
-                     _boosted_odds, _stake, _status, _sport, _game_date, _match, _ref,
-                     odds_boost_pct=_boost)
-        st.session_state[_sk(context, "saving")] = False
+        try:
+            with st.spinner("Opslaan… even geduld."):
+                _do_save(context, db, data, edited_legs,
+                         _boosted_odds, _stake, _status, _sport, _game_date, _match, _ref,
+                         odds_boost_pct=_boost)
+        except Exception as _save_exc:
+            # Niet elke fout komt uit een database-aanroep. Alles wat _do_save
+            # doet vóór zijn eigen try-blokken (het bet-object opbouwen, de
+            # datum omzetten) kon hier ongemerkt ontsnappen — en dan werd de
+            # regel die `saving` weer vrijgeeft nooit bereikt. Resultaat: een
+            # rode Streamlit-foutmelding, en bij de volgende klik een paneel dat
+            # eindeloos op "Opslaan… even geduld." bleef staan.
+            st.error(
+                "❌ Onverwachte fout bij het opslaan — de weddenschap is "
+                "waarschijnlijk NIET opgeslagen. Controleer Geplaatste Bets "
+                "voordat je het opnieuw probeert, anders staat hij straks dubbel."
+            )
+            with st.expander("🔍 Foutdetails (voor debug)", expanded=True):
+                st.code(f"{type(_save_exc).__name__}: {_save_exc}", language=None)
+        finally:
+            # `finally` loopt ook als _do_save een rerun afdwingt of een fout
+            # gooit, dus de vlag kan nooit meer blijven hangen.
+            st.session_state[_sk(context, "saving")] = False
 
     if cancel:
         st.session_state[_sk(context, "state")] = "idle"
@@ -518,8 +563,16 @@ def _render_confirmation(context: str, db) -> None:
 def _do_save(context, db, data, edited_legs, odds, stake, status,
              sport, game_date, match, ref, odds_boost_pct: int = 0):
     bm      = data.get("bookmaker", "unknown")
-    bt_raw  = data.get("bet_type", "single")
-    is_multi = bt_raw in ("parlay", "bet_builder") or len(edited_legs) > 1
+    # Een parlay heeft minstens TWEE legs.
+    #
+    # Hier stond `bt_raw in ("parlay", "bet_builder") or len(edited_legs) > 1`.
+    # Noemde Claude Vision het screenshot een parlay of bet_builder maar las het
+    # er maar één leg uit — niet ongewoon bij een BetCity bet-builder-scherm —
+    # dan was `is_multi` tóch waar en werd een gewone single opgeslagen als
+    # "🎰 Parlay (1 legs)": een parlay-rij in `parlays` plus een spiegelrij in
+    # `resultaten`, in plaats van één losse bet. Het aantal legs is de enige
+    # betrouwbare maatstaf, niet wat het model het scherm noemt.
+    is_multi = len(edited_legs) > 1
 
     # Beschrijving en spelernaam
     if edited_legs:

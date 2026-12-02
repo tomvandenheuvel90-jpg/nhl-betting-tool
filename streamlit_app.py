@@ -218,6 +218,20 @@ def _wl_stats(results: list) -> dict:
     }
 
 
+def _legs_datum(legs: list) -> str:
+    """De vroegste wedstrijddatum (YYYY-MM-DD) in een lijst parlay-legs, of "".
+
+    Eén plek die uit legs een datum haalt, gebruikt door zowel het opslaan van
+    een nieuwe parlay als door _parlay_datum() voor een bestaande.
+    """
+    _datums = [
+        str(l.get("game_date") or "")[:10]
+        for l in (legs or [])
+        if str(l.get("game_date") or "").strip()
+    ]
+    return min(_datums) if _datums else ""
+
+
 def _parlay_datum(parlay: dict) -> str:
     """De datum (YYYY-MM-DD) waarop een parlay in de overzichten hoort.
 
@@ -237,12 +251,7 @@ def _parlay_datum(parlay: dict) -> str:
     _d = str(parlay.get("datum") or "")[:10]
     if _d:
         return _d
-    _leg_datums = [
-        str(l.get("game_date") or "")[:10]
-        for l in (parlay.get("props_json") or [])
-        if str(l.get("game_date") or "").strip()
-    ]
-    return min(_leg_datums) if _leg_datums else ""
+    return _legs_datum(parlay.get("props_json") or [])
 
 
 def _sync_parlay_drift(rows: list, parlays: list) -> list:
@@ -3283,19 +3292,25 @@ with tab_parlay:
         )
 
         _pb1, _pb2 = st.columns(2)
-        # Duplicaatcheck: waarschuw als er al een parlay bestaat met dezelfde odds + inzet van vandaag
+        # De datum waarop deze parlay geboekt wordt: de vroegste wedstrijddatum
+        # van de legs, anders vandaag.
+        _prl_save_datum = _legs_datum(_legs) or tijd.today_iso()
+        # Duplicaatcheck: waarschuw als er al een parlay bestaat met dezelfde
+        # odds + inzet op diezelfde wedstrijddatum. Vergeleek eerder met
+        # vandaag; nu de parlay op de wedstrijddatum wordt geboekt zou die
+        # vergelijking de waarschuwing laten verdwijnen.
         _existing_parlays_check = db.load_parlays()
-        _today_str = tijd.today_iso()
         _dupe_candidates = [
             p for p in _existing_parlays_check
             if abs(float(p.get("gecombineerde_odds") or 0) - round(_comb_odds, 4)) < 0.01
             and abs(float(p.get("inzet") or 0) - float(_inzet)) < 0.01
-            and (p.get("datum") or "")[:10] == _today_str
+            and _parlay_datum(p) == _prl_save_datum
         ]
         if _dupe_candidates:
             st.warning(
-                f"⚠️ Let op: er bestaat al een parlay van vandaag met dezelfde odds ({round(_comb_odds, 2)}) "
-                f"en inzet (€{float(_inzet):.2f}). Controleer of je deze niet dubbel opslaat.",
+                f"⚠️ Let op: er bestaat al een parlay voor {_prl_save_datum} met dezelfde odds "
+                f"({round(_comb_odds, 2)}) en inzet (€{float(_inzet):.2f}). "
+                "Controleer of je deze niet dubbel opslaat.",
                 icon=None,
             )
 
@@ -3303,7 +3318,12 @@ with tab_parlay:
             _new_prl_id = str(uuid.uuid4())[:8]
             db.save_parlay({
                 "id":                 _new_prl_id,
-                "datum":              tijd.now_iso(),
+                # Wedstrijddatum (vroegste leg), niet het moment van opslaan.
+                # Met het opslagmoment viel een parlay die je zondagavond
+                # bouwde voor maandag in de verkeerde week — dezelfde fout die
+                # bij de singles is opgelost. Geen enkele leg met een datum?
+                # Dan valt hij terug op vandaag.
+                "datum":              _prl_save_datum,
                 "props_json":         list(_legs),
                 "gecombineerde_odds": round(_comb_odds, 4),
                 "hit_kans":           round(_hit_ch, 6) if _hit_ch_known else None,
@@ -3325,7 +3345,7 @@ with tab_parlay:
                     "bet":           ", ".join(
                         l.get("player","") or l.get("bet_type","") for l in _legs[:3]
                     ),
-                    "datum":         tijd.now_iso(),
+                    "datum":         _prl_save_datum,
                     "import_method": "handmatig",
                     "bookmaker":     "",
                     "rating":        "",
