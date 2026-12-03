@@ -104,6 +104,7 @@ from ui_components import (
     render_flashscore,
     render_top3,
     render_bet_card,
+    render_fav_write_error,
 )
 
 from scorer import ev, rating
@@ -295,7 +296,7 @@ def _sync_parlay_drift(rows: list, parlays: list) -> list:
 _DB_ERROR_KEY = "_db_write_errors"
 
 
-def _db_check(status, wat: str) -> bool:
+def _db_check(status, wat: str, degraded_is_error: bool = False) -> bool:
     """Controleer de status-dict van een db-schrijfactie en onthoud fouten.
 
     `db.upsert_resultaat()`, `db.remove_resultaat()` en `db.update_parlay()`
@@ -325,6 +326,16 @@ def _db_check(status, wat: str) -> bool:
         )
         return False
     if status.get("degraded"):
+        if degraded_is_error:
+            # Alleen voor de parlays-tabel: load_parlays() leest uit Supabase en
+            # raakt de lokale JSON nooit aan, dus "alleen lokaal" betekent hier
+            # per direct onzichtbaar in de app — geen waarschuwing maar een fout.
+            _msgs.append(
+                ("error", f"❌ {wat} is NIET opgeslagen. De database was onbereikbaar "
+                          f"({status.get('error') or 'onbekende fout'}), dus de parlay "
+                          "verschijnt nergens in de app. Probeer het opnieuw.")
+            )
+            return False
         _msgs.append(
             ("warning", f"⚠️ {wat} is alleen lokaal opgeslagen — de database was "
                         f"onbereikbaar ({status.get('error') or 'onbekende fout'}). "
@@ -596,6 +607,9 @@ elif _os.path.exists("assets/banner.svg"):
 # st.rerun(), waardoor een st.error() op de plek van de actie zelf nooit
 # gerenderd wordt. Zo is een fout zichtbaar in welke tab je ook zit.
 _render_db_errors()
+# Mislukte Shortlist-writes uit ui_components (⭐-knop op de prop-kaart):
+# ook die moeten ná de rerun zichtbaar worden, niet stil verdwijnen.
+render_fav_write_error()
 
 # ─── Tabs ─────────────────────────────────────────────────────────────────────
 
@@ -1585,7 +1599,14 @@ with tab_favorieten:
                 "source":   "handmatig",
             }
             _m_fid = db.make_fav_id(_m_speler, _m_bet)
-            db.add_favoriet(_m_fid, _m_bet_obj, game_date=_m_game_date.isoformat())
+            # Status checken: add_favoriet() kan stil op de lokale JSON
+            # terugvallen, die load_favorieten() nooit leest zolang Supabase
+            # bereikbaar is — dan staat de bet nergens terwijl de app "✅
+            # toegevoegd" zegt (zie db.add_favoriet).
+            if not _db_check(db.add_favoriet(_m_fid, _m_bet_obj,
+                                             game_date=_m_game_date.isoformat()),
+                             "De bet op de Shortlist", degraded_is_error=True):
+                st.rerun()
             if _m_uitkomst != "open" or _m_direct_inzet:
                 _db_check(db.upsert_resultaat(_m_fid, _m_bet_obj, _m_uitkomst, _m_inzet), "De handmatig toegevoegde bet")
             st.success(f"✅ '{_m_speler} — {_m_bet}' toegevoegd!")
@@ -3316,7 +3337,7 @@ with tab_parlay:
 
         if _pb1.button("⭐ Sla parlay op", use_container_width=True, type="primary"):
             _new_prl_id = str(uuid.uuid4())[:8]
-            db.save_parlay({
+            _new_prl_status = db.save_parlay({
                 "id":                 _new_prl_id,
                 # Wedstrijddatum (vroegste leg), niet het moment van opslaan.
                 # Met het opslagmoment viel een parlay die je zondagavond
@@ -3333,6 +3354,10 @@ with tab_parlay:
                 "winst_verlies":      0.0,
                 "legs_json":          {l.get("player","")+"_"+l.get("bet_type",""): "open" for l in _legs},
             })
+            # Niet doorgaan (en de legs niet wissen) als de parlay niet echt is
+            # weggeschreven — anders is je parlay weg én je bouwlijst leeg.
+            if not _db_check(_new_prl_status, "De parlay", degraded_is_error=True):
+                st.rerun()
             if _p_direct:
                 _prl_fav_direct = {
                     "player":        f"🎰 Parlay ({len(_legs)} legs)",
@@ -4240,7 +4265,7 @@ with tab_history:
                     _hshk = f"hshort_{_entry_idx}_{_idx_hp}"
                     if _hpc4.button("⭐ Shortlist", key=_hshk):
                         _fid_h = db.make_fav_id(_player, _bet_type)
-                        db.add_favoriet(_fid_h, {
+                        _fav_status_h = db.add_favoriet(_fid_h, {
                             "player":   _player,
                             "bet_type": _bet_type,
                             "odds":     float(_hp.get("odds") or 1.5),
@@ -4259,6 +4284,8 @@ with tab_history:
                             "composite": float(_hp.get("composite") or 0),
                             "rating":    _hp.get("rating", ""),
                         }, source_session_id=_sid, game_date=tijd.today_iso())
+                        _db_check(_fav_status_h, "De bet op de Shortlist",
+                                  degraded_is_error=True)
                         st.success(f"✅ {_player} toegevoegd aan Shortlist")
                         st.rerun()
                     # Parlay knop

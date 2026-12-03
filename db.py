@@ -706,6 +706,22 @@ def load_favorieten() -> list:
         return []
 
 
+def _write_favorieten(favs: list) -> str:
+    """Schrijf de lokale favorieten-JSON. Geeft "" terug bij succes, anders de
+    foutmelding — zelfde patroon als _write_resultaten(), zodat add_favoriet()
+    kan melden dat een bet NERGENS is opgeslagen in plaats van stil te falen.
+    """
+    try:
+        FAV_FILE.write_text(
+            json.dumps(favs, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as exc:
+        return str(exc)
+    finally:
+        _ttl_clear("favorieten")
+    return ""
+
+
 def save_favorieten(favs: list) -> None:
     """Alleen gebruikt als Supabase niet beschikbaar is.
 
@@ -713,17 +729,31 @@ def save_favorieten(favs: list) -> None:
     één vergeten _ttl_clear() betekende dat load_favorieten() tot 60 seconden
     verouderde data bleef teruggeven — een toegevoegde bet die "niet
     doorkwam". De cache legen hoort bij het schrijven, niet bij de aanroeper.
+
+    Blijft bewust stil voor oudere aanroepers; wie de fout wil weten gebruikt
+    _write_favorieten().
     """
-    try:
-        FAV_FILE.write_text(
-            json.dumps(favs, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:
-        pass
-    _ttl_clear("favorieten")
+    _write_favorieten(favs)
 
 
-def add_favoriet(fav_id: str, bet: dict, source_session_id: str = "", game_date: str = "") -> None:
+def add_favoriet(fav_id: str, bet: dict, source_session_id: str = "", game_date: str = "") -> dict:
+    """Zet een bet op de shortlist (upsert op fav_id).
+
+    Geeft een status-dict terug — zelfde patroon als upsert_resultaat():
+        {"ok": bool, "error": str|None, "degraded": bool}
+
+    * ok=False      -> de bet staat NERGENS.
+    * degraded=True -> alleen naar de lokale JSON geschreven terwijl Supabase
+                       wel is geconfigureerd. Net als bij save_parlay() is dat
+                       hier geen "verdwijnt na een herstart" maar "per direct
+                       onzichtbaar": load_favorieten() leest uitsluitend uit
+                       Supabase en raakt de lokale JSON nooit aan zolang die
+                       read lukt. De UI moet dit dus als FOUT tonen.
+
+    Deze functie retourneerde eerder None en slikte elke fout in, waardoor een
+    mislukte Supabase-write een groene "opgeslagen"-melding opleverde terwijl de
+    bet nergens in de app te vinden was.
+    """
     datum = tijd.today_iso()
 
     # ── Bestaande waarden beschermen ──────────────────────────────────────────
@@ -773,23 +803,27 @@ def add_favoriet(fav_id: str, bet: dict, source_session_id: str = "", game_date:
         "import_method":     _behoud(bet.get("import_method", ""), "import_method"),
         "bookmaker":         _behoud(bet.get("bookmaker", ""), "bookmaker"),
     }
+    _sb_error = ""
     if _using_supabase:
         try:
             _supabase.table("favorieten").upsert(row).execute()
             _ttl_clear("favorieten")
-            return
+            return {"ok": True, "error": None, "degraded": False}
         except Exception as _exc_full:
             # Nieuwe kolommen bestaan mogelijk nog niet — probeer zonder optionele kolommen
             _optional_cols = ("source_session_id", "rating", "composite",
                               "game_date", "import_method", "bookmaker", "team")
+            _sb_error = str(_exc_full)
             try:
                 row_basic = {k: v for k, v in row.items() if k not in _optional_cols}
                 _supabase.table("favorieten").upsert(row_basic).execute()
                 _note_schema_drift("favorieten", _optional_cols, _exc_full)
                 _ttl_clear("favorieten")
-                return
-            except Exception:
-                pass  # Supabase volledig onbeschikbaar → lokale fallback
+                # Alleen optionele kolommen gemist — de bet zelf staat er wel.
+                return {"ok": True, "error": _sb_error, "degraded": False}
+            except Exception as _exc_basic:
+                import logging; logging.warning(f"Supabase add_favoriet: {_exc_basic}")
+                _sb_error = str(_exc_basic)  # Supabase onbeschikbaar → lokale fallback
 
     # JSON fallback — werk bij als de rij al bestaat, anders toevoegen.
     #
@@ -806,8 +840,18 @@ def add_favoriet(fav_id: str, bet: dict, source_session_id: str = "", game_date:
             break
     else:
         favs.insert(0, row)
-    save_favorieten(favs)
-    _ttl_clear("favorieten")
+    _local_err = _write_favorieten(favs)
+
+    if _local_err:
+        return {
+            "ok": False,
+            "error": (f"Supabase: {_sb_error} | lokaal: {_local_err}"
+                      if _sb_error else _local_err),
+            "degraded": False,
+        }
+    if _sb_error:
+        return {"ok": True, "error": _sb_error, "degraded": True}
+    return {"ok": True, "error": None, "degraded": False}
 
 
 def remove_favoriet(fav_id: str) -> None:
@@ -1078,40 +1122,81 @@ def load_parlays() -> list:
     return []
 
 
-def save_parlay(parlay: dict) -> None:
-    """Sla een parlay op (upsert)."""
-    import uuid as _uuid, datetime as _dt
+def save_parlay(parlay: dict) -> dict:
+    """Sla een parlay op (upsert).
+
+    Geeft een status-dict terug — zelfde patroon als upsert_resultaat() en
+    update_parlay():
+        {"ok": bool, "error": str|None, "degraded": bool}
+
+    * ok=False      -> de parlay is NERGENS opgeslagen.
+    * degraded=True -> alleen naar de lokale JSON geschreven terwijl Supabase
+                       wel is geconfigureerd. Bij een parlay is dat erger dan
+                       bij een resultaat-rij: load_parlays() leest in dat geval
+                       UITSLUITEND uit Supabase en raakt de lokale JSON nooit
+                       aan, dus zo'n parlay is METEEN onzichtbaar in de app --
+                       niet pas na een herstart van Streamlit Cloud. Dat is
+                       precies het "hij zegt dat hij geplaatst is maar hij
+                       staat er niet in"-symptoom, dus de UI moet dit als FOUT
+                       tonen, niet als waarschuwing.
+
+    Deze functie retourneerde eerder None en slikte elke fout in. Een mislukte
+    Supabase-write viel stil terug op de lokale JSON en de UI toonde alsnog een
+    groene "parlay opgeslagen"-melding. Zelfde klasse fout als eerder bij
+    update_parlay() en upsert_resultaat(); save_parlay() was de laatste.
+    """
+    import uuid as _uuid
     if "id" not in parlay:
         parlay["id"] = str(_uuid.uuid4())[:8]
     if "datum" not in parlay:
         parlay["datum"] = _now_local().isoformat()
+
+    row = dict(parlay)
+    for field in ("props_json", "legs_json", "legs_auto_json"):
+        if isinstance(row.get(field), (list, dict)):
+            row[field] = json.dumps(row[field], ensure_ascii=False)
+
+    _sb_error = ""
     if _using_supabase:
         try:
-            row = dict(parlay)
-            for field in ("props_json", "legs_json", "legs_auto_json"):
-                if isinstance(row.get(field), (list, dict)):
-                    row[field] = json.dumps(row[field], ensure_ascii=False)
             _supabase.table("parlays").upsert(row).execute()
             _ttl_clear("parlays")
-            return
+            return {"ok": True, "error": None, "degraded": False}
         except Exception as e:
             import logging; logging.warning(f"Supabase save_parlay (full): {e}")
+            _sb_error = str(e)
             # Retry zonder legs_json/legs_auto_json — kolommen bestaan mogelijk nog niet in Supabase
             try:
                 row_no_legs = {k: v for k, v in row.items() if k not in ("legs_json", "legs_auto_json")}
                 _supabase.table("parlays").upsert(row_no_legs).execute()
                 _ttl_clear("parlays")
-                return
+                # De parlay zelf staat er wel; alleen de leg-statussen ontbreken.
+                # Dat raakt de P&L niet, dus geen fout.
+                return {"ok": True, "error": _sb_error, "degraded": False}
             except Exception as e2:
                 import logging; logging.warning(f"Supabase save_parlay (fallback): {e2}")
+                _sb_error = str(e2)
+
     existing = load_parlays()
     existing = [p for p in existing if p.get("id") != parlay["id"]]
     existing.insert(0, parlay)
+    _local_err = ""
     try:
         _local_path("parlays.json").write_text(json.dumps(existing, indent=2, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as e3:
+        _local_err = str(e3)
     _ttl_clear("parlays")
+
+    if _local_err:
+        return {
+            "ok": False,
+            "error": (f"Supabase: {_sb_error} | lokaal: {_local_err}"
+                      if _sb_error else _local_err),
+            "degraded": False,
+        }
+    if _sb_error:
+        return {"ok": True, "error": _sb_error, "degraded": True}
+    return {"ok": True, "error": None, "degraded": False}
 
 
 def update_parlay(parlay_id: str, updates: dict) -> dict:

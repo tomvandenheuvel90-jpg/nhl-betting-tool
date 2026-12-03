@@ -474,6 +474,15 @@ def _render_confirmation(context: str, db) -> None:
                     "player":      _lp or None,
                     "team":        _lt or None,
                 })
+        if context == "shortlist" and n_legs > 1:
+            st.error(
+                f"🚫 Dit screenshot heeft {n_legs} legs — dat is een parlay, en een "
+                "parlay kan niet op de Shortlist. De Shortlist is voor losse props: "
+                "een parlay zou daar als één naamloze regel landen en zijn legs "
+                "kwijtraken.\n\n"
+                "Annuleer en upload hem in **🎯 Parlay Builder** (of in "
+                "**📋 Geplaatste Bets** als je hem alleen wilt vastleggen)."
+            )
         if n_legs == 1 and bt_raw in ("parlay", "bet_builder"):
             st.warning(
                 "⚠️ Het screenshot is herkend als "
@@ -627,9 +636,33 @@ def _do_save(context, db, data, edited_legs, odds, stake, status,
 
     # ── Shortlist: opslaan als favoriet + resultaat ──────────────────────────
     if context == "shortlist":
+        # Een parlay hoort niet op de Shortlist. Deze tak negeerde `is_multi`
+        # volledig: een 3-leg parlay werd opgeslagen als ÉÉN favoriet met de
+        # naam van de wedstrijd, de legs werden weggegooid en er kwam niets in
+        # de parlays-tabel. Gevolg: hij stond nooit bij "Opgeslagen Parlays" en
+        # was dus in de praktijk onvindbaar.
+        if is_multi:
+            st.error(
+                f"🚫 Niet opgeslagen: dit is een parlay van {len(edited_legs)} legs "
+                "en die kan niet op de Shortlist. Upload hem in 🎯 Parlay Builder, "
+                "of in 📋 Geplaatste Bets als je hem alleen wilt vastleggen."
+            )
+            return
         fav_id = db.make_fav_id(player, desc)
+        # Eerst de favoriet, en pas verder als die echt is weggeschreven.
+        # db.add_favoriet() slikte elke fout in en gaf niets terug: een mislukte
+        # Supabase-write viel stil terug op de lokale JSON, die
+        # load_favorieten() nooit leest zolang Supabase bereikbaar is. Gevolg:
+        # groene "opgeslagen"-melding en een bet die nergens in de app stond.
         try:
-            db.add_favoriet(fav_id, bet_obj, game_date=game_date.isoformat())
+            _fav_status = db.add_favoriet(fav_id, bet_obj,
+                                          game_date=game_date.isoformat())
+        except Exception as exc:
+            st.error(f"Fout bij opslaan in de Shortlist: {exc}")
+            return
+        if not _db_write_ok(_fav_status, "in de Shortlist", degraded_is_error=True):
+            return
+        try:
             _res_status = db.upsert_resultaat(fav_id, bet_obj, status, stake)
         except Exception as exc:
             st.error(f"Fout bij opslaan: {exc}")
@@ -657,7 +690,8 @@ def _do_save(context, db, data, edited_legs, odds, stake, status,
         return
 
 
-def _db_write_ok(status, waar: str, extra: str = "") -> bool:
+def _db_write_ok(status, waar: str, extra: str = "",
+                 degraded_is_error: bool = False) -> bool:
     """Controleer de status-dict van db.upsert_resultaat()/save_parlay().
 
     `db.upsert_resultaat()` gooit geen exceptie meer bij een mislukte write maar
@@ -677,6 +711,19 @@ def _db_write_ok(status, waar: str, extra: str = "") -> bool:
         )
         return False
     if status.get("degraded"):
+        if degraded_is_error:
+            # Voor de parlays- en favorieten-tabel is "alleen lokaal" geen
+            # waarschuwing maar een fout: load_parlays()/load_favorieten() lezen
+            # uit Supabase en raken de lokale JSON nooit aan zolang die read
+            # lukt, dus de bet is per direct onzichtbaar in de app.
+            st.error(
+                f"❌ De weddenschap is NIET opgeslagen {waar}. De database was "
+                f"onbereikbaar ({status.get('error') or 'onbekende fout'}), dus hij "
+                "is alleen op de server zelf weggeschreven en verschijnt nergens "
+                "in de app. Probeer het opnieuw."
+                + (f"\n\n{extra}" if extra else "")
+            )
+            return False
         st.warning(
             "⚠️ Alleen lokaal opgeslagen — de database was onbereikbaar "
             f"({status.get('error') or 'onbekende fout'}). Op Streamlit Cloud "
@@ -750,8 +797,18 @@ def _save_as_parlay(db, edited_legs, odds, stake, status, sport,
         "legs_json":          legs_json,
     }
 
+    # De parlay-rij EERST, en pas verder als die echt is weggeschreven. Zonder
+    # deze check kon save_parlay() stil mislukken (zie db.save_parlay) terwijl de
+    # app "✅ Parlay opgeslagen" toonde en de parlay nergens te vinden was.
     try:
-        db.save_parlay(parlay_dict)
+        _prl_status = db.save_parlay(parlay_dict)
+    except Exception as exc:
+        st.error(f"Fout bij opslaan van de parlay: {exc}")
+        return False
+    if not _db_write_ok(_prl_status, "als parlay", degraded_is_error=True):
+        return False
+
+    try:
         # Sla ook op in resultaten voor P&L tracking
         prl_fav = {
             **bet_obj,

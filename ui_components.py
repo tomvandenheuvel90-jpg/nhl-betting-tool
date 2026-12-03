@@ -103,11 +103,39 @@ def render_fav_button(ma: dict, sport_label: str, bet_source: str):
     fid     = db.make_fav_id(fav_bet["player"], fav_bet["bet_type"])
     if fid not in fav_ids:
         if st.button("☆ Opslaan in Favorieten", key=f"fav_{key}", use_container_width=True):
-            db.add_favoriet(fid, fav_bet)
+            _fav_status_melden(db.add_favoriet(fid, fav_bet))
             st.rerun()
     else:
         st.markdown("<div style='color:#4ade80;text-align:center;padding:4px'>"
                     "⭐ Opgeslagen in Favorieten</div>", unsafe_allow_html=True)
+
+
+
+def _fav_status_melden(status) -> bool:
+    """Toon een fout als db.add_favoriet() de bet niet echt heeft opgeslagen.
+
+    add_favoriet() kan stil terugvallen op de lokale JSON, die
+    load_favorieten() nooit leest zolang Supabase bereikbaar is. Zonder deze
+    check verdwijnt de bet dan zonder enig signaal (zie db.add_favoriet).
+    De melding wordt in session_state gezet omdat de aanroepers direct daarna
+    st.rerun() doen — een st.error() vlak vóór een rerun wordt nooit getoond.
+    """
+    if not isinstance(status, dict):
+        return True
+    if status.get("ok") and not status.get("degraded"):
+        return True
+    st.session_state["_fav_write_error"] = (
+        "❌ De bet is NIET op de Shortlist opgeslagen. Databasefout: "
+        f"{status.get('error') or 'onbekend'}"
+    )
+    return False
+
+
+def render_fav_write_error() -> None:
+    """Toon en wis een onthouden fout van _fav_status_melden()."""
+    _msg = st.session_state.pop("_fav_write_error", None)
+    if _msg:
+        st.error(_msg)
 
 
 def _match_top3_header(match_analyses: list, sport_label: str):
@@ -699,7 +727,7 @@ def render_bet_card(bet: dict, rank: int, total: int, is_fav: bool = False, sess
                 if _fav_adj is not None and abs(_fav_adj - float(bet["odds"])) > 0.001:
                     _composite = bet.get("composite", 0.5)
                     _adj_ev    = _composite * (_fav_adj - 1) - (1 - _composite)
-                    db.add_favoriet(fid, {**bet, "odds": _fav_adj, "ev": _adj_ev}, source_session_id=session_id, game_date=game_date)
+                    _fav_status_melden(db.add_favoriet(fid, {**bet, "odds": _fav_adj, "ev": _adj_ev}, source_session_id=session_id, game_date=game_date))
                 else:
-                    db.add_favoriet(fid, bet, source_session_id=session_id, game_date=game_date)
+                    _fav_status_melden(db.add_favoriet(fid, bet, source_session_id=session_id, game_date=game_date))
             st.rerun()
