@@ -259,6 +259,17 @@ def render_screenshot_import(context: str, client=None) -> None:
     import db
 
     _init_state(context)
+
+    # Bevestiging van de vorige opslagactie. _reset() doet st.rerun(), dus een
+    # melding op de plek van de actie zelf verdwijnt meteen; een st.toast() is
+    # op mobiel makkelijk te missen. Deze blijft staan tot de volgende
+    # interactie en benoemt expliciet in WELKE tab de bet nu staat — een single
+    # die je in de Parlay Builder uploadt landt namelijk alleen in
+    # 📋 Geplaatste Bets, niet in de tab waar je hem uploadde.
+    _klaar = st.session_state.pop(_sk(context, "saved_msg"), None)
+    if _klaar:
+        st.success(_klaar)
+
     state = st.session_state[_sk(context, "state")]
 
     if state == "idle":
@@ -627,9 +638,9 @@ def _do_save(context, db, data, edited_legs, odds, stake, status,
     if context == "geplaatste_bets":
         if is_multi and edited_legs:
             ok = _save_as_parlay(db, edited_legs, odds, stake, status, sport,
-                                 game_date, match, bm, bet_obj)
+                                 game_date, match, bm, bet_obj, context)
         else:
-            ok = _save_as_single(db, player, desc, bet_obj, status, stake)
+            ok = _save_as_single(db, player, desc, bet_obj, status, stake, context)
         if ok:
             _reset(context)
         return
@@ -682,9 +693,9 @@ def _do_save(context, db, data, edited_legs, odds, stake, status,
     if context == "parlay":
         if is_multi and edited_legs:
             ok = _save_as_parlay(db, edited_legs, odds, stake, status, sport,
-                                 game_date, match, bm, bet_obj)
+                                 game_date, match, bm, bet_obj, context)
         else:
-            ok = _save_as_single(db, player, desc, bet_obj, status, stake)
+            ok = _save_as_single(db, player, desc, bet_obj, status, stake, context)
         if ok:
             _reset(context)
         return
@@ -732,7 +743,7 @@ def _db_write_ok(status, waar: str, extra: str = "",
     return True
 
 
-def _save_as_single(db, player, desc, bet_obj, status, stake):
+def _save_as_single(db, player, desc, bet_obj, status, stake, context=""):
     fav_id = db.make_fav_id(player, desc)
     try:
         _res_status = db.upsert_resultaat(fav_id, bet_obj, status, float(stake))
@@ -742,11 +753,18 @@ def _save_as_single(db, player, desc, bet_obj, status, stake):
     if not _db_write_ok(_res_status, "in Geplaatste Bets"):
         return False
     st.toast("✅ Weddenschap opgeslagen in Geplaatste Bets!", icon="✅")
+    if context:
+        st.session_state[_sk(context, "saved_msg")] = (
+            f"✅ **{player}** opgeslagen als **losse bet** (1 leg) — je vindt hem "
+            "in de tab **📋 Geplaatste Bets**. Losse bets komen niet bij "
+            "Opgeslagen Parlays te staan."
+        )
     return True
 
 
 def _save_as_parlay(db, edited_legs, odds, stake, status, sport,
-                    game_date, match, bm, bet_obj):
+                    game_date, match, bm, bet_obj, context=""):
+    _ctx_hint = context
     parlay_id = uuid.uuid4().hex[:8]
 
     props_json = []
@@ -827,7 +845,12 @@ def _save_as_parlay(db, edited_legs, odds, stake, status, sport,
         # staan. De parlay valt dan terug op de merge-loop in Dashboard /
         # Geplaatste Bets, die hem synthetisch toevoegt. Vandaar: wél melden.
         return False
-    st.toast("✅ Parlay opgeslagen in Geplaatste Bets!", icon="✅")
+    st.toast("✅ Parlay opgeslagen!", icon="✅")
+    if _ctx_hint:
+        st.session_state[_sk(_ctx_hint, "saved_msg")] = (
+            f"✅ Parlay van **{len(edited_legs)} legs** opgeslagen — je vindt hem bij "
+            "**🎯 Opgeslagen Parlays** en in **📋 Geplaatste Bets**."
+        )
     return True
 
 
