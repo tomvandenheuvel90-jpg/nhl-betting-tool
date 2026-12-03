@@ -104,7 +104,6 @@ from ui_components import (
     render_flashscore,
     render_top3,
     render_bet_card,
-    render_fav_write_error,
 )
 
 from scorer import ev, rating
@@ -607,9 +606,14 @@ elif _os.path.exists("assets/banner.svg"):
 # st.rerun(), waardoor een st.error() op de plek van de actie zelf nooit
 # gerenderd wordt. Zo is een fout zichtbaar in welke tab je ook zit.
 _render_db_errors()
-# Mislukte Shortlist-writes uit ui_components (⭐-knop op de prop-kaart):
-# ook die moeten ná de rerun zichtbaar worden, niet stil verdwijnen.
-render_fav_write_error()
+# Mislukte Shortlist-writes uit ui_components (⭐-knop op de prop-kaart): ook
+# die moeten ná de rerun zichtbaar worden, niet stil verdwijnen. Bewust hier
+# uitgeschreven in plaats van een functie uit ui_components te importeren —
+# dat is één extra naam die bij elke deploy moet kloppen, en de melding is
+# gewoon een string in session_state. ui_components zet hem, hier lezen we hem.
+_fav_err = st.session_state.pop("_fav_write_error", None)
+if _fav_err:
+    st.error(_fav_err)
 
 # ─── Tabs ─────────────────────────────────────────────────────────────────────
 

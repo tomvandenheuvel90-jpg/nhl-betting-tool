@@ -117,8 +117,10 @@ def _fav_status_melden(status) -> bool:
     add_favoriet() kan stil terugvallen op de lokale JSON, die
     load_favorieten() nooit leest zolang Supabase bereikbaar is. Zonder deze
     check verdwijnt de bet dan zonder enig signaal (zie db.add_favoriet).
-    De melding wordt in session_state gezet omdat de aanroepers direct daarna
-    st.rerun() doen — een st.error() vlak vóór een rerun wordt nooit getoond.
+    De melding wordt in session_state gezet onder "_fav_write_error" omdat de
+    aanroepers direct daarna st.rerun() doen — een st.error() vlak vóór een
+    rerun wordt nooit getoond. streamlit_app.py leest en toont hem bovenaan de
+    pagina, naast _render_db_errors().
     """
     if not isinstance(status, dict):
         return True
@@ -129,13 +131,6 @@ def _fav_status_melden(status) -> bool:
         f"{status.get('error') or 'onbekend'}"
     )
     return False
-
-
-def render_fav_write_error() -> None:
-    """Toon en wis een onthouden fout van _fav_status_melden()."""
-    _msg = st.session_state.pop("_fav_write_error", None)
-    if _msg:
-        st.error(_msg)
 
 
 def _match_top3_header(match_analyses: list, sport_label: str):
